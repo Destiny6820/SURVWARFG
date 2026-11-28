@@ -34,11 +34,17 @@ const PORT = pickPort();
 const HOST = '0.0.0.0';
 
 // ---------------- 配置 ----------------
+const CREDS_FILE = path.join(process.env.DATA_DIR || '.', 'creds.json');
+function loadCreds() {
+  try { return JSON.parse(fs.readFileSync(CREDS_FILE, 'utf8')); } catch { return {}; }
+}
+const FILE_CREDS = loadCreds();
+
 const CFG = {
   panelBase: (process.env.PANEL_BASE || 'https://www.powerupstack.com').replace(/\/+$/, ''),
   serverId: process.env.SERVER_ID || '01a10aa2-19ab-7d70-917e-7827452c1e2a',
-  email: process.env.PANEL_EMAIL || '',
-  password: process.env.PANEL_PASSWORD || '',
+  email: process.env.PANEL_EMAIL || FILE_CREDS.email || '',
+  password: process.env.PANEL_PASSWORD || FILE_CREDS.password || '',
   claimUrl: process.env.CLAIM_URL || 'https://survwar.dockhosting.cloud/shop/api/claim',
   claimKey: process.env.CLAIM_KEY || 'survwar-claim-2026',
   bridgeOn: String(process.env.BRIDGE ?? '1') !== '0',
@@ -292,7 +298,7 @@ function toGive(command, player) {
 async function processClaim(player, code) {
   blog(`收到取件码：玩家=${player} 码=${code}`);
   let c;
-  try { c = await claim(code, player); } catch (e) { blog(`校验请求失败：${e.message}`); return; }
+  try { c = await claim(code, player); } catch (e) { blog(`校验请求失败（下轮重试）：${e.message}`); return false; }
 
   if (c.ok) {
     const cmd = toGive(c.reward && c.reward.command, player);
@@ -303,6 +309,7 @@ async function processClaim(player, code) {
     blog(`❌ 校验不通过 ${player}：${c.msg || '未知原因'}`);
     await sendCommand(`tell "${player}" §c[手机] ${c.msg || '取件失败'}`);
   }
+  return true;
 }
 
 let bridgeRunning = false;
@@ -331,9 +338,8 @@ async function tick() {
     for (const h of hits) {
       const key = `${h.player}|${h.code}`;
       if (seen.has(key)) continue;
-      seen.add(key);
-      saveJSON(SEEN_FILE, [...seen].slice(-2000));
-      await processClaim(h.player, h.code);
+      const done = await processClaim(h.player, h.code);
+      if (done) { seen.add(key); saveJSON(SEEN_FILE, [...seen].slice(-2000)); }
     }
   } catch (e) {
     blog('轮询异常：' + e.message);
@@ -372,6 +378,39 @@ function readBody(req) {
   });
 }
 
+function readBodyURL(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const obj = {};
+      for (const kv of raw.split('&')) {
+        if (!kv) continue;
+        const i = kv.indexOf('=');
+        obj[decodeURIComponent((i < 0 ? kv : kv.slice(0, i)).replace(/\+/g, ' '))] = decodeURIComponent((i < 0 ? '' : kv.slice(i + 1)).replace(/\+/g, ' '));
+      }
+      resolve(obj);
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+const SETUP_PAGE = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SURVWAR 桥接设置</title></head>
+<body style="margin:0;font-family:-apple-system,'PingFang SC',sans-serif;background:#f4f3ee;color:#1a1b1c;">
+<div style="max-width:420px;margin:0 auto;padding:24px 18px;">
+  <h2 style="font-size:18px;margin:0 0 6px;">桥接连接游戏面板</h1>
+  <p style="font-size:13px;color:#6b7280;line-height:1.7;margin:0 0 18px;">填一次面板账号，桥接立刻开始工作。密码只写进这台服务器的私有文件，不进代码、不进仓库。</p>
+  <form method="POST" action="/setup">
+    <label style="display:block;font-size:13px;margin-bottom:6px;">面板邮箱</label>
+    <input name="email" placeholder="面板登录邮箱" style="width:100%;box-sizing:border-box;padding:12px;font-size:15px;border:1px solid #dcdbd4;border-radius:10px;margin-bottom:14px;">
+    <label style="display:block;font-size:13px;margin-bottom:6px;">面板密码</label>
+    <input name="password" type="password" placeholder="输入面板密码" style="width:100%;box-sizing:border-box;padding:12px;font-size:15px;border:1px solid #dcdbd4;border-radius:10px;margin-bottom:18px;">
+    <button type="submit" style="width:100%;padding:14px;font-size:16px;font-weight:600;border:0;border-radius:10px;background:#3a7d44;color:#fff;">保存并连接</button>
+  </form>
+</div></body></html>`;
+
 function doRedeemLocal(codeIn, playerIn) {
   const code = String(codeIn || '').trim();
   const player = String(playerIn || '').trim();
@@ -397,6 +436,34 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && p === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(`SURVWAR 兑换服务在线 ✅ 码数=${Object.keys(codes).length} 桥接=${CFG.bridgeOn ? '开' : '关'} 面板=${session.ok ? '已登录' : '未登录'}`);
+  }
+
+  // 一次性填密码页：手机上打开就能填，不用改面板环境变量
+  if (p === '/setup') {
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(SETUP_PAGE);
+    }
+    if (req.method === 'POST') {
+      const body = await readBodyURL(req);
+      const email = String(body.email || '').trim();
+      const password = String(body.password || '').trim();
+      if (!email || !password) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('邮箱和密码都要填');
+      }
+      saveJSON(CREDS_FILE, { email, password });
+      CFG.email = email;
+      CFG.password = password;
+      session.ok = false;
+      blog('已通过网页写入面板账号，立即开始校验');
+      const lg = await panelLogin(true);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`<html><body style="font-family:sans-serif;padding:24px;">
+        <h3>已保存</h3>
+        <p>登录结果：${lg.ok ? '✅ 成功，桥接已开始工作' : '❌ 失败 → ' + (lg.msg || lg.step)}</p>
+        <p><a href="/diag">点这里看自检详情</a></p></body></html>`);
+    }
   }
 
   // 自检：每一步的真实结果
