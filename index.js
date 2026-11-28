@@ -295,7 +295,30 @@ function toGive(command, player) {
   return c;
 }
 
-async function processClaim(player, code) {
+// 从日志还原「当前在线玩家」：最后一条 connected/spawned 与 disconnected 谁靠后
+function onlineSet(logText) {
+  const on = new Set();
+  const re = /Player (connected|disconnected|Spawned):\s*([^,\r\n]+)/g;
+  let m;
+  while ((m = re.exec(logText)) !== null) {
+    const name = m[2].trim().toLowerCase();
+    if (m[1] === 'disconnected') on.delete(name); else on.add(name);
+  }
+  return on;
+}
+
+const OFFLINE_NOTICE = new Map();
+
+async function processClaim(player, code, online) {
+  const offKey = `${player}|${code}`;
+  if (online && !online.has(player.toLowerCase())) {
+    const last = OFFLINE_NOTICE.get(offKey) || 0;
+    if (Date.now() - last > 60000) {
+      OFFLINE_NOTICE.set(offKey, Date.now());
+      blog(`⏸ 玩家 ${player} 不在线，暂不消耗取件码（上线后自动处理）`);
+    }
+    return false;
+  }
   blog(`收到取件码：玩家=${player} 码=${code}`);
   let c;
   try { c = await claim(code, player); } catch (e) { blog(`校验请求失败（下轮重试）：${e.message}`); return false; }
@@ -335,10 +358,11 @@ async function tick() {
     const tail = L.text.slice(-60000);
     while ((m = CLAIM_RE.exec(tail)) !== null) hits.push({ player: m[1].trim(), code: m[2] });
 
+    const online = onlineSet(tail);
     for (const h of hits) {
       const key = `${h.player}|${h.code}`;
       if (seen.has(key)) continue;
-      const done = await processClaim(h.player, h.code);
+      const done = await processClaim(h.player, h.code, online);
       if (done) { seen.add(key); saveJSON(SEEN_FILE, [...seen].slice(-2000)); }
     }
   } catch (e) {
