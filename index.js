@@ -1,12 +1,37 @@
 // SURVWAR 快递手机 · 兑换服务（零依赖版，只用 Node 内置模块）
 // 不需要 npm install，不需要 express / cors
-// 启动：node index.js   端口读环境变量 PORT，默认 3000
+// 启动：node index.js
+// 端口自动适配：按 SERVER_PORT > PORT > 3000 的顺序读取平台分配的环境变量
+// 监听地址固定 0.0.0.0，保证容器外（平台反代/公网）能连进来
 
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const PORT = Number(process.env.PORT || 3000);
+function pickPort() {
+  const cands = [
+    process.env.SERVER_PORT,
+    process.env.PORT,
+    process.env.SILLY_PORT,
+    process.env.APP_PORT,
+    process.env.PUBLIC_PORT
+  ];
+  for (const c of cands) {
+    const n = Number(String(c || '').trim());
+    if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+  }
+  // 兜底：扫描环境变量里所有像端口的值
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/port/i.test(k)) {
+      const n = Number(String(v || '').trim());
+      if (Number.isInteger(n) && n > 0 && n < 65536) return n;
+    }
+  }
+  return 3000;
+}
+
+const PORT = pickPort();
+const HOST = '0.0.0.0';
 const ADMIN_KEY = process.env.ADMIN_KEY || 'survwar-admin-2026';
 const DATA_DIR = process.env.DATA_DIR || '.';
 const CODES_FILE = path.join(DATA_DIR, 'codes.json');
@@ -158,7 +183,41 @@ const server = http.createServer(async (req, res) => {
   reply(res, 404, { ok: false, msg: '接口不存在：' + p });
 });
 
-server.listen(PORT, () => {
-  console.log(`✅ 兑换服务启动，端口 ${PORT}`);
-  console.log(`   测试：POST http://127.0.0.1:${PORT}/redeem  {"code":"test123","player":"Steve"}`);
-});
+// 同一个请求处理函数绑到多个端口上：主端口（环境变量）+ 3000 + 8080
+// 平台把外部端口转发到哪个都能接到，不用猜它到底给的是哪个变量
+const handler = server.listeners('request')[0];
+const bound = [];
+
+function tryListen(port, isPrimary) {
+  if (bound.includes(port)) return;
+  const s = http.createServer(handler);
+  s.on('error', (e) => {
+    if (isPrimary) {
+      console.log(`⚠️ 主端口 ${port} 未占用成功：${e.code || e.message}（继续尝试备用端口）`);
+    }
+  });
+  s.listen(port, HOST, () => {
+    bound.push(port);
+    console.log(`✅ 兑换服务已监听 ${HOST}:${port}` + (isPrimary ? '（主端口）' : '（备用）'));
+  });
+}
+
+tryListen(PORT, true);
+[3000, 8080].forEach((p) => { if (p !== PORT) tryListen(p, false); });
+
+setTimeout(() => {
+  console.log('--------------------------------------------');
+  console.log(`✅ 兑换服务就绪，实际监听端口：${bound.join(', ') || '无'}`);
+  console.log(`   自测：POST http://127.0.0.1:${bound[0] || PORT}/redeem  {"code":"test123","player":"Steve"}`);
+  const hints = Object.entries(process.env)
+    .filter(([k]) => /^(SERVER_PORT|PORT|PUBLIC_PORT|APP_PORT|SILLY_PORT|.*_URL|.*_DOMAIN|.*_HOST)$/i.test(k) && String(process.env[k] || '').trim())
+    .map(([k, v]) => `   ${k}=${v}`);
+  if (hints.length) console.log('   平台环境变量：\n' + hints.join('\n'));
+  console.log('--------------------------------------------');
+}, 800);
+
+// 保活：防止进程因空事件循环/异常静默退出
+process.on('uncaughtException', (e) => console.log('❌ 未捕获异常：' + (e && e.stack || e)));
+process.on('unhandledRejection', (e) => console.log('❌ 未处理 Promise：' + e));
+setInterval(() => {}, 1 << 30);
+
