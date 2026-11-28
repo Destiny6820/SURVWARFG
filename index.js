@@ -99,6 +99,34 @@ async function readJSON(r) {
 // ---------------- 面板会话 ----------------
 let session = { jar: makeJar(), csrf: '', at: 0, ok: false };
 
+// 面板接口可能有好几种写法，挨个试，第一个通的记下来（不硬编码猜死的路径）
+const EP = { csrf: null, login: null, logs: null, command: null };
+const CSRF_PATHS = ['/api/csrf', '/api/v1/csrf', '/sanctum/csrf-cookie'];
+const LOGIN_PATHS = ['/api/v1/auth/login', '/api/auth/login', '/auth/login'];
+const LOGS_PATHS = ['/api/v1/instances/{id}/logs', '/api/v1/servers/{id}/logs', '/api/v1/instances/{id}/log'];
+const CMD_PATHS = ['/api/v1/instances/{id}/actions/command', '/api/v1/servers/{id}/actions/command', '/api/v1/instances/{id}/command'];
+
+async function getCsrf(jar) {
+  if (EP.csrf) {
+    const r = await req(CFG.panelBase + EP.csrf, { headers: { Accept: 'application/json' } });
+    jar.absorb(r);
+    const j = await readJSON(r);
+    return { ok: true, csrf: j.token || j.csrfToken || j.csrf || 'x', body: j, http: r.status };
+  }
+  const tries = [];
+  for (const p of CSRF_PATHS) {
+    try {
+      const r = await req(CFG.panelBase + p, { headers: { Accept: 'application/json' } });
+      jar.absorb(r);
+      const j = await readJSON(r);
+      const csrf = j.token || j.csrfToken || j.csrf || '';
+      tries.push({ path: p, http: r.status, hasToken: !!csrf });
+      if (r.ok && csrf) { EP.csrf = p; return { ok: true, csrf, tries }; }
+    } catch (e) { tries.push({ path: p, err: e.message }); }
+  }
+  return { ok: false, tries };
+}
+
 async function panelLogin(force = false) {
   if (session.ok && !force && Date.now() - session.at < 20 * 60 * 1000) return { ok: true, step: 'cache' };
   const jar = makeJar();
@@ -109,30 +137,60 @@ async function panelLogin(force = false) {
   }
 
   try {
-    const cRes = await req(CFG.panelBase + '/api/csrf', { headers: { Accept: 'application/json' } });
-    jar.absorb(cRes);
-    const cJson = await readJSON(cRes);
-    const csrf = cJson.token || cJson.csrfToken || cJson.csrf || '';
-    if (!csrf) return { ok: false, step: 'csrf', msg: `CSRF 没拿到（HTTP ${cRes.status}）`, body: cJson };
+    const C = await getCsrf(jar);
+    if (!C.ok) return { ok: false, step: 'csrf', msg: 'CSRF 接口都没拿到', tries: C.tries };
+    const csrf = C.csrf;
 
-    const lRes = await req(CFG.panelBase + '/api/v1/auth/login', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-csrf-token': csrf,
-        Origin: CFG.panelBase,
-        Referer: CFG.panelBase + '/',
-        Cookie: jar.apply()
-      },
-      body: JSON.stringify({ email: CFG.email, password: CFG.password })
-    });
-    jar.absorb(lRes);
-    const lJson = await readJSON(lRes);
-    if (!lRes.ok) return { ok: false, step: 'login', msg: `登录失败 HTTP ${lRes.status}`, body: lJson };
+    const bodies = [
+      { email: CFG.email, password: CFG.password },
+      { username: CFG.email, password: CFG.password },
+      { email: CFG.email, password: CFG.password, remember: true }
+    ];
+    const paths = EP.login ? [EP.login] : LOGIN_PATHS;
+    const attempts = [];
 
-    session = { jar, csrf, at: Date.now(), ok: true };
-    console.log('[桥接] 面板登录成功');
-    return { ok: true, step: 'login' };
+    for (const path of paths) {
+      for (const body of bodies) {
+        try {
+          const r = await req(CFG.panelBase + path, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'x-csrf-token': csrf,
+              'x-xsrf-token': csrf,
+              Origin: CFG.panelBase,
+              Referer: CFG.panelBase + '/',
+              Cookie: jar.apply()
+            },
+            body: JSON.stringify(body)
+          });
+          jar.absorb(r);
+          const j = await readJSON(r);
+          const keys = Object.keys(body).join('+');
+          attempts.push({ path, keys, http: r.status, body: j });
+          if (r.ok && !(j && j.error)) {
+            EP.login = path;
+            // 关键：登录成功后 CSRF 会轮换，不重新取就会一直 csrf_invalid
+            let fresh = csrf;
+            try {
+              const cRes2 = await req(CFG.panelBase + (EP.csrf || '/api/csrf'), {
+                headers: { Accept: 'application/json', Cookie: jar.apply() }
+              });
+              jar.absorb(cRes2);
+              const cj2 = await readJSON(cRes2);
+              fresh = cj2.token || cj2.csrfToken || cj2.csrf || csrf;
+            } catch { /* 保持旧值 */ }
+            session = { jar, csrf: fresh, at: Date.now(), ok: true };
+            console.log(`[桥接] 面板登录成功（${path} / ${keys}）`);
+            return { ok: true, step: 'login', path, keys };
+          }
+        } catch (e) {
+          attempts.push({ path, keys: Object.keys(body).join('+'), err: e.message });
+        }
+      }
+    }
+    return { ok: false, step: 'login', msg: '登录全部尝试均失败', attempts };
   } catch (e) {
     return { ok: false, step: 'network', msg: '连不上面板：' + e.message };
   }
@@ -152,22 +210,55 @@ function panelHeaders() {
 }
 
 async function fetchLogs() {
-  const url = `${CFG.panelBase}/api/v1/servers/${CFG.serverId}/logs`;
-  const r = await req(url, { headers: panelHeaders() });
-  const j = await readJSON(r);
-  if (r.status === 401 || r.status === 403) { session.ok = false; return { ok: false, http: r.status, msg: '会话失效', body: j }; }
-  const text = j.text || (j.data && j.data.text) || j.logs || '';
-  return { ok: r.ok, http: r.status, text: String(text || ''), body: text ? null : j };
+  const paths = EP.logs ? [EP.logs] : LOGS_PATHS;
+  const tries = [];
+  for (const raw of paths) {
+    const p = raw.replace('{id}', CFG.serverId);
+    try {
+      const r = await req(CFG.panelBase + p, { headers: panelHeaders() });
+      const j = await readJSON(r);
+      if (r.status === 401 || r.status === 403) {
+        session.ok = false;
+        tries.push({ path: p, http: r.status, body: j });
+        continue;
+      }
+      const text = j.text || (j.data && j.data.text) || j.logs || '';
+      tries.push({ path: p, http: r.status, len: String(text || '').length });
+      if (r.ok) {
+        EP.logs = raw;
+        return { ok: true, http: r.status, text: String(text || ''), body: text ? null : j, tries };
+      }
+    } catch (e) { tries.push({ path: p, err: e.message }); }
+  }
+  return { ok: false, http: tries[tries.length - 1] && tries[tries.length - 1].http, body: tries, tries };
 }
 
 async function sendCommand(command) {
   if (CFG.dry) { console.log('[DRY] 命令：' + command); return { ok: true, dry: true }; }
-  if (!session.ok) await panelLogin();
-  const url = `${CFG.panelBase}/api/v1/servers/${CFG.serverId}/actions/command`;
-  const r = await req(url, { method: 'POST', headers: panelHeaders(), body: JSON.stringify({ command }) });
-  const j = await readJSON(r);
-  console.log(`[桥接] 命令 HTTP ${r.status}：${command}`);
-  return { ok: r.ok, http: r.status, body: j };
+  if (!session.ok) {
+    const lg = await panelLogin();
+    if (!lg.ok) return { ok: false, step: 'login', body: lg };
+  }
+  const paths = EP.command ? [EP.command] : CMD_PATHS;
+  const tries = [];
+  for (const raw of paths) {
+    const p = raw.replace('{id}', CFG.serverId);
+    try {
+      const r = await req(CFG.panelBase + p, { method: 'POST', headers: panelHeaders(), body: JSON.stringify({ command }) });
+      const j = await readJSON(r);
+      const hint = (r.status === 409 || (j && j.errorCode === 'instance_not_running'))
+        ? '实例当前没运行（state=stopped），启动后再发命令'
+        : undefined;
+      tries.push({ path: p, http: r.status, body: j, hint });
+      if (r.ok) {
+        EP.command = raw;
+        console.log(`[桥接] 命令 HTTP ${r.status}：${command}`);
+        return { ok: true, http: r.status, path: p };
+      }
+    } catch (e) { tries.push({ path: p, err: e.message }); }
+  }
+  console.log(`[桥接] 命令全部失败：${command}`);
+  return { ok: false, tries };
 }
 
 // ---------------- 主站校验 ----------------
